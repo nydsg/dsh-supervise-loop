@@ -6,6 +6,44 @@ A DeepSeek Harness bundle for supervised building: **one agent writes, a differe
 - The **supervisor** never edits anything. It reads, runs, and clicks through the deliverable as the end users you describe, then reports friction and prioritized fixes back to you.
 - Used per conversation: the entry point is a button in the composer, so a chat that does not need supervision never pays for it.
 
+## Install
+
+```bash
+dsh plugin add dsh-supervise-loop
+```
+
+Or install straight from the repository:
+
+```bash
+dsh plugin add github:nydsg/dsh-supervise-loop
+```
+
+Restart DSH (or refresh the page) after installing so the Host half loads. The plugin needs DSH 0.2.1 or newer.
+
+To remove it:
+
+```bash
+dsh plugin remove dsh-supervise-loop
+```
+
+## Cost and risk — read before installing
+
+This plugin runs **multiple sub-agents per round**, so it is far more expensive than an ordinary chat turn:
+
+| What it does | What it costs |
+|---|---|
+| Every round starts a worker, a role planner, 1–3 reviewers, and a merge step | 2–5 sub-agent runs per round |
+| Default is 3 rounds | up to ~15 sub-agent runs for one `supervise_loop` call |
+| A reviewer with screen tools takes a screenshot per action | each screenshot is thousands of tokens |
+
+Measured on a small UI-review task (3 required questions, `reviewEffort: standard`): about **8 minutes** and 3–5 sub-agents. A task with 8 review questions took **114 minutes** before the effort guardrails existed — `reviewEffort` is what keeps that from happening, and it is worth setting deliberately.
+
+**What it reads and where data goes:** the worker and reviewers read and run files in the conversation's working directory. Everything runs through your configured LLM provider — the plugin itself sends nothing anywhere else, and writes nothing outside `.supervise-loop/<run>/` in that directory plus whatever the worker builds.
+
+**Reviewers can touch your screen.** When screen-control tools are present, reviewers may screenshot, click, and type. The bundle denies destructive tool calls (`delete`, `uninstall`, `shutdown`, `send_mail`, `purchase`, …) and serializes reviewers when pointer control exists, so that two of them never fight over one mouse. This is a guard, not a sandbox: treat a screen-capable reviewer as an agent acting on your real desktop.
+
+**Turn it off** in the Plugin Manager; nothing else changes. Runs already on disk stay in `.supervise-loop/` and can be deleted at any time.
+
 ## Parameters
 
 | Parameter | Meaning |

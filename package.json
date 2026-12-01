@@ -1,16 +1,45 @@
 {
-  "name": "@local/dsh-supervise-loop",
-  "version": "1.0.0",
-  "private": true,
+  "name": "dsh-supervise-loop",
+  "version": "1.1.0",
+  "private": false,
   "type": "module",
-  "description": "Autonomous supervisor -> worker -> checker -> critic loop for DeepSeek Harness.",
+  "description": "Runs a build-review loop: a worker builds the goal, separate reviewer sub-agents use the result as real end users, and the findings return to the human.",
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "supervisor",
+    "subagent",
+    "code-review"
+  ],
+  "license": "MIT",
+  "author": "liguanhua",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/nydsg/dsh-supervise-loop.git"
+  },
+  "homepage": "https://github.com/nydsg/dsh-supervise-loop#readme",
+  "bugs": {
+    "url": "https://github.com/nydsg/dsh-supervise-loop/issues"
+  },
+  "engines": {
+    "dsh": ">=0.2.1"
+  },
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
   },
-  "files": ["index.js", "client.js", "cordis.patch.yml", "locale/*.json", "docs", "icon.svg", "README.md"],
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "icon.svg",
+    "README.md",
+    "LICENSE"
+  ],
   "dsh": {
     "bundle": { "patch": "./cordis.patch.yml" },
     "client": {

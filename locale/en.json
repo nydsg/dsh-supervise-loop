@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Supervise loop",
-    "description": "Delegate one goal to an autonomous supervisor, worker, checker, and critic loop that repeats until the acceptance rubric passes.",
+    "description": "Runs a build-review loop: a worker builds the goal, separate reviewer sub-agents use the result as real end users, and the findings return to the human. Entry point: the 监管 button at the bottom-right of the composer.",
     "detail": "docs/DETAIL.md"
   }
 }

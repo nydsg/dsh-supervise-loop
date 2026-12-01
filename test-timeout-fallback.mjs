@@ -8,7 +8,7 @@
  * Scenario B: every in-loop supervisor call fails — the run must still end with
  * a final review instead of an empty report.
  */
-import { mkdtemp, readFile } from 'node:fs/promises'
+import { mkdtemp, readFile, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -46,7 +46,7 @@ function makeCtx(dir, calls, behaviour, options = {}) {
       async startActivation(spec) {
         calls.push(spec.label)
         if (options.onActivate) options.onActivate(spec)
-        const activation = behaviour(spec)
+        const activation = await behaviour(spec)
         // A reviewer's identity is registered by runAgent immediately after this
         // call resolves, so the probe has to wait one microtask turn — not for
         // the activation to settle, which happens after the identity is dropped.
@@ -84,7 +84,17 @@ const failed = (reason, childId) => ({
   dispose: async () => {},
 })
 
-async function run(name, behaviour, expect) {  const dir = await mkdtemp(join(tmpdir(), 'supervise-'))
+/** Reviewer and worker prompts captured by scenarios that assert prompt content. */
+const prompts = []
+const workerPrompts = []
+const mergePrompts = []
+
+/** The temp dir of the scenario currently running, for behaviours that write. */
+let currentDir = null
+
+async function run(name, behaviour, expect) {
+  const dir = await mkdtemp(join(tmpdir(), 'supervise-'))
+  currentDir = dir
   const calls = []
   const { ctx, getTool, guards, guardProbes } = makeCtx(dir, calls, behaviour, expect)
   mod.apply(ctx)
@@ -96,6 +106,8 @@ async function run(name, behaviour, expect) {  const dir = await mkdtemp(join(tm
       maxRounds: expect.maxRounds,
       questions: expect.questions,
       serializeJudges: expect.serializeJudges,
+      reviewEffort: expect.reviewEffort,
+      subject: expect.subject,
     },
     { agent: { id: 'fake' }, signal: new AbortController().signal },
   )
@@ -131,6 +143,9 @@ async function run(name, behaviour, expect) {  const dir = await mkdtemp(join(tm
       ? [['轮次里有收尾复查', value.rounds.some((r) => String(r.note).startsWith('收尾复查'))]]
       : []),
     [`REPORT.md 含「${expect.reportText}」`, report.includes(expect.reportText)],
+    ...(expect.reportNotContains === undefined
+      ? []
+      : [[`REPORT.md 不含「${expect.reportNotContains}」`, !report.includes(expect.reportNotContains)]]),
     ['没有卡死', elapsed < 5000],
     ...(expect.workerCalls === undefined
       ? []
@@ -162,6 +177,54 @@ async function run(name, behaviour, expect) {  const dir = await mkdtemp(join(tm
         expect.detectScreen ? '检测到屏幕控制工具' : '未检测到屏幕控制工具',
         Boolean(value.reviewMode && value.reviewMode.screenControl) === expect.detectScreen,
       ]]),
+    ...(expect.detectPointer === undefined
+      ? []
+      : [[
+        expect.detectPointer ? '检测到指针控制工具' : '未检测到指针控制工具',
+        Boolean(value.reviewMode && value.reviewMode.pointerControl) === expect.detectPointer,
+      ]]),
+    ...(expect.detectReadOnlyScreen === undefined
+      ? []
+      : [[
+        expect.detectReadOnlyScreen ? '识别为只能截屏' : '未识别为只能截屏',
+        Boolean(value.reviewMode && value.reviewMode.readOnlyScreen) === expect.detectReadOnlyScreen,
+      ]]),
+    ...(expect.effort === undefined
+      ? []
+      : [[`评审力度为 ${expect.effort}`, Boolean(value.reviewMode) && value.reviewMode.effort === expect.effort]]),
+    ...(expect.promptContains === undefined
+      ? []
+      : [[
+        `评审提示词含「${expect.promptContains}」`,
+        prompts.some((text) => text.includes(expect.promptContains)),
+      ]]),
+    ...(expect.workerPromptContains === undefined
+      ? []
+      : [[
+        `worker 提示词含「${expect.workerPromptContains}」`,
+        workerPrompts.some((text) => text.includes(expect.workerPromptContains)),
+      ]]),
+    ...(expect.mergePromptContains === undefined
+      ? []
+      : [[
+        `汇总提示词含「${expect.mergePromptContains}」`,
+        mergePrompts.some((text) => text.includes(expect.mergePromptContains)),
+      ]]),
+    ...(expect.promptContainsAlso === undefined
+      ? []
+      : [[
+        `评审提示词另含「${expect.promptContainsAlso}」`,
+        prompts.some((text) => text.includes(expect.promptContainsAlso)),
+      ]]),
+    ...(expect.workerTimedOutWithFiles
+      ? [[
+        '超时但产物已落盘时仍跑了评审',
+        calls.some((c) => c.startsWith('judge r1')),
+      ]]
+      : []),
+    ...(expect.judgeRan
+      ? [['没有因为超时被当成 worker 失败', value.rounds.every((r) => !String(r.note).includes('worker 失败'))]]
+      : []),
     ...(expect.guardProbe === undefined
       ? []
       : [[
@@ -174,6 +237,7 @@ async function run(name, behaviour, expect) {  const dir = await mkdtemp(join(tm
   ]
 
   console.log(`\n[${name}] calls: ${calls.join(' -> ')} | elapsed ${elapsed}ms`)
+  if (process.env.SUPERVISE_DEBUG_REPORT) console.log('--- REPORT ---\n' + report)
   if (guardProbes.length) console.log('  guardProbes:', JSON.stringify(guardProbes))
   let failedChecks = 0
   for (const [label, ok] of checks) {
@@ -306,7 +370,7 @@ failures.push(await run(
 ))
 
 failures.push(await run(
-  'G 有屏幕控制工具时自动串行评审',
+  'G 有指针控制工具时自动串行评审',
   (spec) => {
     const label = spec.label
     if (label.startsWith('worker')) return completed({ summary: '建好了页面', changed: [{ path: 'index.html' }] })
@@ -339,7 +403,48 @@ failures.push(await run(
     reportText: '按钮太多',
     toolNames: ['mcp__wincu__windows_computer_use_click', 'read_image'],
     expectSerial: true,
-    detectScreen: true,
+    detectPointer: true,
+  },
+))
+
+// A reviewer that can only screenshot contends for nothing, so serializing it
+// would triple the wall clock for no safety gain.
+failures.push(await run(
+  'G2 只能截屏时仍并行',
+  (spec) => {
+    const label = spec.label
+    if (label.startsWith('worker')) return completed({ summary: '建好了页面', changed: [{ path: 'index.html' }] })
+    if (label.startsWith('judge planner')) return completed({ judges: [{ role: '新手', focus: '看得懂吗' }, { role: '审阅者', focus: '简约吗' }] })
+    if (label === 'judge r1.1') return completed({
+      worked: true, tried: '看了截图', friction: '无',
+      suggestions: [{ priority: 'nice', what: '配色偏淡', how: '加深一档' }],
+      improvements: [], blocking: false, summary: '能用',
+    }, 'child-p1')
+    if (label === 'judge r1.2') return completed({
+      worked: true, tried: '看了截图', friction: '无',
+      suggestions: [{ priority: 'nice', what: '留白不够', how: '加 8px' }],
+      improvements: [], blocking: false, summary: '可用',
+    }, 'child-p2')
+    if (label.startsWith('judge merge')) return completed({
+      blocking: false, summary: '两位都通过',
+      suggestions: [
+        { priority: 'nice', what: '配色偏淡', how: '加深一档' },
+        { priority: 'nice', what: '留白不够', how: '加 8px' },
+      ],
+      improvements: [],
+    })
+    return failed('unexpected label')
+  },
+  {
+    maxRounds: 1,
+    state: 'APPROVED',
+    workerCalls: 1,
+    finalReview: false,
+    reportText: '配色偏淡',
+    toolNames: ['mcp__wincu__windows_computer_use_screenshot', 'mcp__wincu__windows_computer_use_snapshot', 'read_image'],
+    expectSerial: false,
+    detectPointer: false,
+    detectReadOnlyScreen: true,
   },
 ))
 
@@ -369,7 +474,41 @@ failures.push(await run(
     reportText: '加个说明',
     toolNames: ['read', 'pwsh', 'read_image'],
     expectSerial: false,
-    detectScreen: false,
+    detectPointer: false,
+  },
+))
+
+failures.push(await run(
+  'J 评审力度可指定',
+  (spec) => {
+    const label = spec.label
+    if (label.startsWith('worker')) return completed({ summary: '建好了', changed: [{ path: 'a.txt' }] })
+    if (label.startsWith('judge planner')) return completed({ judges: [{ role: '新手', focus: '能不能用' }] })
+    if (label === 'judge r1.1') {
+      // The effort block must actually reach the reviewer prompt.
+      prompts.push(spec.prompt.map((p) => p.text).join('\n'))
+      return completed({
+        worked: true, tried: '看了一眼', friction: '无',
+        suggestions: [{ priority: 'nice', what: '微调', how: '改一行' }],
+        improvements: [], blocking: false, summary: '可用',
+      }, 'child-eff')
+    }
+    if (label.startsWith('judge merge')) return completed({
+      blocking: false, summary: '通过',
+      suggestions: [{ priority: 'nice', what: '微调', how: '改一行' }],
+      improvements: [],
+    })
+    return failed('unexpected label')
+  },
+  {
+    maxRounds: 1,
+    state: 'APPROVED',
+    workerCalls: 1,
+    finalReview: false,
+    reportText: '微调',
+    reviewEffort: 'fast',
+    effort: 'fast',
+    promptContains: '以直接观察为准，快',
   },
 ))
 
@@ -400,6 +539,179 @@ failures.push(await run(
     // The reviewer must not be able to write, but must be able to read and drive.
     probeGuardFor: { label: 'judge r1.1', childId: 'judge-child-1', tools: ['write', 'read', 'pwsh'] },
     guardProbe: { denyTool: 'write', allowTool: 'read' },
+  },
+))
+
+// The merge step sometimes drops structured answers the judges did supply.
+// Completeness must come from the answers that exist, or the report prints
+// "unanswered" for questions the run already accepted.
+failures.push(await run(
+  'F2 汇总漏答但评审答了，仍应算答过',
+  (spec) => {
+    const label = spec.label
+    if (label.startsWith('worker')) return completed({ summary: '做完了', changed: [{ path: 'a.txt' }] })
+    if (label.startsWith('judge planner')) return completed({ judges: [{ role: '审阅者', focus: '按清单作答' }] })
+    if (label === 'judge r1.1') return completed({
+      worked: true, tried: '看图', friction: '无',
+      answers: [{ id: 'Q1', answer: '蓝色' }, { id: 'Q2', answer: '不太好' }],
+      suggestions: [], improvements: [], blocking: false, summary: '可用',
+    }, 'child-f2')
+    // The merge forgets both answers entirely.
+    if (label.startsWith('judge merge')) return completed({
+      blocking: false, summary: '评审通过', suggestions: [], improvements: [],
+    })
+    return failed('unexpected label')
+  },
+  {
+    maxRounds: 1,
+    state: 'APPROVED',
+    workerCalls: 1,
+    finalReview: false,
+    // The report renders answers verbatim, not the merge summary.
+    reportText: '不太好',
+    questions: ['页面主色是什么？', '这个界面算不算简约？'],
+    allowEmptySuggestions: true,
+    reportNotContains: '未回答的问题',
+  },
+))
+
+// The worker has to see the required questions verbatim. A worker that has to
+// guess writes something the reviewers cannot score against.
+failures.push(await run(
+  'K 点名问题会传给 worker',
+  (spec) => {
+    const label = spec.label
+    if (label.startsWith('worker')) {
+      workerPrompts.push(spec.prompt.map((p) => p.text).join('\n'))
+      return completed({ summary: '做完了', changed: [{ path: 'a.txt' }] })
+    }
+    if (label.startsWith('judge planner')) return completed({ judges: [{ role: '审阅者', focus: '按清单' }] })
+    if (label === 'judge r1.1') return completed({
+      worked: true, tried: '看了', friction: '无',
+      answers: [{ id: 'Q1', answer: '答了' }],
+      suggestions: [], improvements: [], blocking: false, summary: '可用',
+    }, 'child-k')
+    if (label.startsWith('judge merge')) return completed({
+      blocking: false, summary: '通过', suggestions: [], improvements: [],
+    })
+    return failed('unexpected label')
+  },
+  {
+    maxRounds: 1,
+    state: 'APPROVED',
+    workerCalls: 1,
+    finalReview: false,
+    reportText: '答了',
+    questions: ['页面主色是什么颜色？'],
+    allowEmptySuggestions: true,
+    workerPromptContains: '页面主色是什么颜色？',
+  },
+))
+
+// Provenance rules must reach every reviewer regardless of effort, and the merge
+// step must re-check them. A number derived from CSS was once written as if it
+// had been measured; that is a quality defect, not a speed tradeoff.
+failures.push(await run(
+  'L 证据来源规则进入评审与汇总',
+  (spec) => {
+    const label = spec.label
+    if (label.startsWith('worker')) return completed({ summary: '做完了', changed: [{ path: 'a.txt' }] })
+    if (label.startsWith('judge planner')) return completed({ judges: [{ role: '审阅者', focus: '看图' }] })
+    if (label === 'judge r1.1') {
+      prompts.push(spec.prompt.map((p) => p.text).join('\n'))
+      return completed({
+        worked: true, tried: '看了', friction: '无',
+        suggestions: [], improvements: [], blocking: false, summary: '可用',
+      }, 'child-l')
+    }
+    if (label.startsWith('judge merge')) {
+      mergePrompts.push(spec.prompt.map((p) => p.text).join('\n'))
+      return completed({ blocking: false, summary: '通过', suggestions: [], improvements: [] })
+    }
+    return failed('unexpected label')
+  },
+  {
+    maxRounds: 1,
+    state: 'APPROVED',
+    workerCalls: 1,
+    finalReview: false,
+    reportText: '# 监管报告',
+    allowEmptySuggestions: true,
+    reviewEffort: 'fast',
+    // Even the fastest effort must carry the provenance rules.
+    promptContains: '推算出来的数字必须写「约」',
+    mergePromptContains: '改成「约」或「估算」',
+  },
+))
+
+// A reviewer will review the worker's report instead of the product unless the
+// subject is stated. The block must reach the reviewer prompt.
+failures.push(await run(
+  'M 评审对象进入提示词',
+  (spec) => {
+    const label = spec.label
+    if (label.startsWith('worker')) return completed({ summary: '做完了', changed: [{ path: 'a.txt' }] })
+    if (label.startsWith('judge planner')) return completed({ judges: [{ role: '审阅者', focus: '看图' }] })
+    if (label === 'judge r1.1') {
+      prompts.push(spec.prompt.map((p) => p.text).join('\n'))
+      return completed({
+        worked: true, tried: '看了', friction: '无',
+        suggestions: [], improvements: [], blocking: false, summary: '可用',
+      }, 'child-m')
+    }
+    if (label.startsWith('judge merge')) return completed({
+      blocking: false, summary: '通过', suggestions: [], improvements: [],
+    })
+    return failed('unexpected label')
+  },
+  {
+    maxRounds: 1,
+    state: 'APPROVED',
+    workerCalls: 1,
+    finalReview: false,
+    reportText: '# 监管报告',
+    allowEmptySuggestions: true,
+    subject: 'index.html 渲染出来的页面',
+    promptContains: 'index.html 渲染出来的页面',
+    // The anti-confusion hint must be there even without an explicit subject.
+    promptContainsAlso: '不是被评审的产物本身',
+  },
+))
+
+// A worker that times out after writing its files has not failed. Judging it as a
+// failure throws away finished work.
+failures.push(await run(
+  'N 超时但有产物时不判失败',
+  async (spec) => {
+    const label = spec.label
+    if (label.startsWith('worker')) {
+      // Simulate "wrote the deliverable, then hung": the file lands, but the
+      // activation never settles.
+      await writeFile(join(currentDir, 'deliverable.txt'), 'done\n', 'utf8')
+      return { childId: 'child-n', result: new Promise(() => {}), dispose: async () => {} }
+    }
+    if (label.startsWith('judge planner')) return completed({ judges: [{ role: '审阅者', focus: '看一眼' }] })
+    if (label === 'judge r1.1') return completed({
+      worked: true, tried: '看了产物', friction: '无',
+      suggestions: [{ priority: 'nice', what: '补说明', how: '加一行' }],
+      improvements: [], blocking: false, summary: '产物在',
+    }, 'child-n2')
+    if (label.startsWith('judge merge')) return completed({
+      blocking: false, summary: '超时但产物可用',
+      suggestions: [{ priority: 'nice', what: '补说明', how: '加一行' }],
+      improvements: [],
+    })
+    return failed('unexpected label')
+  },
+  {
+    maxRounds: 1,
+    state: 'APPROVED',
+    finalReview: false,
+    // The report names the files that landed despite the timeout.
+    reportText: 'worker 超时未返回，但已写出',
+    // The worker never returned, yet the review must still have run.
+    workerTimedOutWithFiles: true,
+    judgeRan: true,
   },
 ))
 

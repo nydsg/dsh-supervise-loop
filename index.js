@@ -9,7 +9,7 @@
  * supervisor's previous suggestions.
  */
 
-import { mkdir, writeFile, appendFile, readFile } from 'node:fs/promises'
+import { mkdir, writeFile, appendFile, readFile, readdir, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 
 const PROVIDER = 'spawn'
@@ -27,23 +27,41 @@ const TOTAL_BUDGET_MS = budget('DSH_SUPERVISE_TOTAL_BUDGET_MS', 40 * 60 * 1000)
 const MAX_JUDGES = 3
 
 /**
- * Tool-name fragments that mean "this agent can drive the real screen".
- * Parallel reviewers would fight over one pointer and one foreground window, so
- * their presence forces the judges to run one after another.
+ * Tool-name fragments that move the real pointer or type into the foreground
+ * window. Two reviewers holding these would land each other's clicks in the
+ * wrong application, so they must run one at a time.
  */
-const SCREEN_CONTROL_HINTS = [
-  'windows_computer_use',
-  'computer_use',
-  'cua_',
-  'screenshot',
+const POINTER_CONTROL_HINTS = [
+  'click',
+  'double_click',
+  'type_text',
+  'keypress',
+  'press_key',
   'mouse_',
+  'drag',
+  'scroll',
   'keyboard_',
+  'sendkeys',
 ]
 
 /**
- * Does the calling agent hold a tool that moves the real pointer or captures the
- * real screen? Names are matched loosely because the provider is pluggable: a
- * different CUA backend registers different tool names.
+ * Tool-name fragments that only *read* the screen. A screenshot does not fight
+ * for the pointer, so reviewers that only capture can still run in parallel —
+ * serializing them would triple the wall clock for no safety gain.
+ */
+const SCREEN_READ_HINTS = [
+  'screenshot',
+  'snapshot',
+  'accessibility_tree',
+  'ocr',
+  'capture',
+  'read_image',
+]
+
+/**
+ * Split the calling agent's screen tools into "can take over the pointer" and
+ * "can only look". Names are matched loosely because the provider is pluggable:
+ * a different CUA backend registers different tool names.
  */
 function detectScreenControl(ctx, agent) {
   let names = []
@@ -51,13 +69,24 @@ function detectScreenControl(ctx, agent) {
     const definitions = ctx.tools.definitions(agent)
     names = (definitions || []).map((definition) => String(definition && definition.name || ''))
   } catch {
-    return { screenControl: false, evidence: [] }
+    return { pointer: false, readOnly: false, evidence: [], pointerTools: [], readTools: [] }
   }
-  const hits = names.filter((name) => {
-    const lowered = name.toLowerCase()
-    return SCREEN_CONTROL_HINTS.some((hint) => lowered.includes(hint))
-  })
-  return { screenControl: hits.length > 0, evidence: hits.slice(0, 6) }
+  const lowered = names.map((name) => ({ name, lower: name.toLowerCase() }))
+  const pointerTools = lowered
+    .filter((entry) => POINTER_CONTROL_HINTS.some((hint) => entry.lower.includes(hint)))
+    .map((entry) => entry.name)
+  const readTools = lowered
+    .filter((entry) => SCREEN_READ_HINTS.some((hint) => entry.lower.includes(hint)))
+    .map((entry) => entry.name)
+  return {
+    // Pointer control is what actually requires serialization.
+    pointer: pointerTools.length > 0,
+    // Reading alone is enough to call it a screen review, but not to serialize.
+    readOnly: pointerTools.length === 0 && readTools.length > 0,
+    evidence: [...pointerTools, ...readTools].slice(0, 8),
+    pointerTools: pointerTools.slice(0, 6),
+    readTools: readTools.slice(0, 6),
+  }
 }
 
 // ---------------------------------------------------------------- schemas ---
@@ -97,6 +126,19 @@ const SUPERVISOR_SCHEMA = {
           friction: { type: 'string' },
         },
         required: ['name', 'tried', 'worked'],
+        additionalProperties: false,
+      },
+    },
+    answers: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          id: { type: 'string' },
+          answer: { type: 'string' },
+          evidence: { type: 'string' },
+        },
+        required: ['id', 'answer'],
         additionalProperties: false,
       },
     },
@@ -233,12 +275,25 @@ function listText(lines) {
   return lines.length ? lines.map((x) => `- ${x}`).join('\n') : '- 无'
 }
 
-function workerPrompt({ goal, round, maxRounds, memory, lastSuggestions, progressPath, progressEvery }) {
+function workerPrompt({ goal, round, maxRounds, memory, lastSuggestions, progressPath, progressEvery, questions = [] }) {
+  // The required questions decide what the deliverable must actually cover. The
+  // worker has to see them verbatim: a worker that has to guess writes something
+  // the reviewers cannot score, and no amount of review fixes that.
+  const questionBlock = questions.length
+    ? [
+        '',
+        '交付物必须能回答下面这些问题（评审者会逐条打分，答不上来就算不合格）：',
+        ...questions.map((q) => `${q.id}. ${q.text}`),
+        '',
+        '这些问题的原文就在下面，不要自己改写成别的问题，也不要在产物里解释「题目没给清楚」。',
+      ]
+    : []
   return [
     '你是这个任务里唯一负责写代码/写产物的 worker。一个独立的监管子代理之后会以真实使用者的身份试用你的成果。',
     '',
     '用户交给你的任务（原文，逐字遵守）：',
     goal,
+    ...questionBlock,
     '',
     `这是第 ${round}/${maxRounds} 轮。`,
     '',
@@ -264,7 +319,16 @@ function workerPrompt({ goal, round, maxRounds, memory, lastSuggestions, progres
   ].join('\n')
 }
 
-function supervisorPrompt({ goal, brief, round, work, cwd, final }) {
+function supervisorPrompt({ goal, brief, round, work, cwd, final, questions = [] }) {
+  const questionBlock = questions.length
+    ? [
+        '',
+        '用户点名要求逐条回答这些问题，一条都不能少（答不上也要写「无法判定」并说明）：',
+        ...questions.map((q) => `${q.id}. ${q.text}`),
+        '',
+        '在 answers 里按 id 逐条作答。',
+      ]
+    : []
   return [
     '你是一个监管子代理，不是开发者。你绝对不要修改、创建、删除任何文件。',
     '你的职责：把自己当成这个产物未来的**真实使用者**，真的去用它，然后把问题和改进方案交回给用户。',
@@ -274,6 +338,7 @@ function supervisorPrompt({ goal, brief, round, work, cwd, final }) {
     '',
     '用户交给 worker 的任务（用于判断产物是否回应了需求）：',
     goal,
+    ...questionBlock,
     '',
     `当前工作目录：${cwd}`,
     final
@@ -295,7 +360,7 @@ function supervisorPrompt({ goal, brief, round, work, cwd, final }) {
     '判 blocking 的标准要严：跑不起来、核心目标没实现、文档与实际不符、明显的桩/假实现。',
     '不要因为"还能更好"就判 blocking。',
     '',
-    '按 schema 返回：personas、suggestions、improvements、blocking、summary。',
+    '按 schema 返回：personas、answers（每个问题一条）、suggestions、improvements、blocking、summary。',
   ].join('\n')
 }
 
@@ -317,8 +382,62 @@ function judgePlannerPrompt({ goal, brief }) {
   ].join('\n')
 }
 
-/** One parallel judge: a single user persona, really using the deliverable. */
-function judgePrompt({ role, focus, goal, brief, work, cwd, questions, screenControl, serial }) {
+/**
+ * How hard the reviewers should dig. The default is `standard`: observe
+ * directly, and only measure what would change the verdict. `fast` skips
+ * measurement entirely; `deep` allows repeating verification.
+ */
+const EFFORT_BLOCKS = {
+  fast: [
+    '',
+    '工作方式：**以直接观察为准，快**。',
+    '- 看、读、跑一条最短路径就够，不要为了验证一个数字自己写脚本、批量扫描、反复复算。',
+    '- 只有直接影响 blocking 判断的数值才值得单独测量，其余的写「看上去 / 目测」即可。',
+    '- 一个结论有证据就停，不要为了更精确再验一遍。',
+  ],
+  standard: [
+    '',
+    '工作方式：**直接观察优先，只验会改变结论的东西**。',
+    '- 先用产物自己的输出、命令回显、文件内容、屏幕画面作证据；这些够支撑结论就不要另起炉灶。',
+    '- 只有当某个数字会改变 blocking 判断（例如“算不算达标”）时，才自己去测量它。',
+    '- 已经能下结论的数字，不要为了更精确再算一遍；同一个数字不要复算第二次。',
+    '- 但**凡是你写下的结论，必须真的验过**：说「按钮点了没反应」就要真点一次，说「文件没被改」就要真查一次。少写几条没关系，写下的每条都要站得住。',
+    '- 宁可少写两条建议，也要让写出来的每一条都站得住。',
+  ],
+  deep: [
+    '',
+    '工作方式：**可以深挖**。',
+    '- 允许写脚本、量像素、跑多组对照来支撑结论。',
+    '- 同样地，同一个结论验到能下判断即可，不要重复验证同一件事。',
+    '- 值得深挖的场合：两位评审对同一事实说法不一致，或者一个数字直接决定 blocking 与否。',
+  ],
+}
+
+/**
+ * Provenance rules. These cost no extra work and fix the failure that showed up
+ * in practice: a number derived from CSS values was written as if it had been
+ * measured, and source-code findings were mixed into "what I saw on screen".
+ */
+const EVIDENCE_RULE = [
+  '',
+  '证据规则（比速度优先，任何力度都必须遵守）：',
+  '- 每个数字都要能说清来源：屏幕上看到的 / 跑命令得到的 / 读源码或按色值推算的。',
+  '- 推算出来的数字必须写「约」「估算」或「按 X 推算」，绝对不要写成「实测」。',
+  '- 读源码或看 CSS 得到的结论，要注明「查源码可知」，不要混进看图得到的结论里。',
+  '- 你写下的每个「实测」背后都必须有一条你真跑过的命令或一次真实操作；没有就改措辞。',
+]
+
+function judgePrompt({ role, focus, goal, brief, work, cwd, questions, screenControl, pointer, serial, effort = 'standard', subject }) {
+  // Without an explicit subject a reviewer will happily review the worker's own
+  // report instead of the product. This block removes the ambiguity.
+  const subjectBlock = [
+    '',
+    '评审对象（只评审这些，别评审别的）：',
+    subject || '工作目录里由 worker 产出的东西（下面 worker 自述里有具体文件）。',
+    '',
+    '特别注意：如果目录里有 `review.md`、`REPORT.md` 这类文件，它们只是 worker 或上一个环节写的**说明文档**，不是被评审的产物本身。',
+    '除非上面明确把某个报告列为评审对象，否则不要花时间评价报告写得好不好、结构该怎么改——那是另一个问题。',
+  ]
   const questionBlock = questions.length
     ? [
         '',
@@ -328,6 +447,7 @@ function judgePrompt({ role, focus, goal, brief, work, cwd, questions, screenCon
         '每一条都必须在 answers 里给出对应 id 的回答，一条都不能少。',
         '不许改写成你自己的分析框架，不许用评分表代替逐条作答。',
         '答不上来也要写一条「无法判定」并说明为什么，但不能漏。',
+        '这些问题的答案来自产物本身，不是来自对报告的讨论。',
       ]
     : []
   const screenBlock = screenControl
@@ -338,9 +458,11 @@ function judgePrompt({ role, focus, goal, brief, work, cwd, questions, screenCon
         '- 只操作这个工作目录里的产物；不要碰用户的其它窗口、聊天软件、邮箱、浏览器标签。',
         '- 绝对不要点击「删除」「卸载」「退出」「关机」「发送」「购买」「支付」这类不可逆动作。',
         '- 不许再派子代理，你要自己动手。',
-        serial
-          ? '- 本轮你和别的评审是**串行**跑的，任何时刻只有你一个人在动屏幕，放心操作。'
-          : '',
+        pointer
+          ? (serial
+              ? '- 本轮你和别的评审是**串行**跑的，任何时刻只有你一个人在动屏幕，放心操作。'
+              : '- 注意：你有指针控制工具，本轮却按并行执行。操作时保守一些，只动你自己打开的窗口。')
+          : '- 你只能看屏幕、不能操作，所以本轮评审是并行的；不要尝试点击或输入。',
         '- 操作完把你实际点了什么写进 tried，把看到的写进 evidence。',
       ].filter(Boolean)
     : []
@@ -354,6 +476,7 @@ function judgePrompt({ role, focus, goal, brief, work, cwd, questions, screenCon
     '',
     '用户写的监管提示词（供你理解背景，不要照抄成建议）：',
     brief || '（未填写）',
+    ...subjectBlock,
     ...questionBlock,
     ...screenBlock,
     '',
@@ -367,6 +490,8 @@ function judgePrompt({ role, focus, goal, brief, work, cwd, questions, screenCon
     '3. 记录试了什么、成没成、卡在哪。',
     '4. 只报你这一轮亲眼看到的：每个问题都要有 evidence（输出、报错、文件内容或行号）。没证据的不要写。',
     '5. 严重程度：blocking=不修就没法用；should=能用但难受；nice=锦上添花。',
+    ...EVIDENCE_RULE,
+    ...(EFFORT_BLOCKS[effort] || []),
     '',
     '只代表你自己这一票，不要替别的评审者发言。',
     '用你被要求使用的语言回答（用户中文就用中文），不要中英混排。',
@@ -401,6 +526,12 @@ function aggregatePrompt({ goal, rounds, questions }) {
     '4. 按 必须修 → 应该修 → 可选 排序，每条写清怎么改。',
     '5. blocking 只有在存在"不修就没法用"的问题时才为 true。',
     '6. improvements 汇总成 2-4 条整体方向，合并重复的。',
+    '',
+    '证据校对（不要跳过）：',
+    '- 检查每条建议里的数字：推算出来的数字如果被写成了「实测」，把它改成「约」或「估算」，或直接删掉这个数字。',
+    '- 把「读源码/CSS 才知道」的结论与「看图/操作才知道」的结论分开表述，不要混成一条。',
+    '- 两位评审给出互相矛盾的数字时，不要随便选一个：保留双方并注明「评审间数字不一致」，或删掉该数字只保留结论。',
+    '- 宁可少一条建议，也不要保留一条证据经不起查的建议。',
     '',
     '按 schema 返回：suggestions、improvements、blocking、summary（一两句话说明整体判断和分歧点）。',
   ].join('\n')
@@ -564,12 +695,57 @@ function parseJson(text) {
   }
 }
 
-async function runAgent(ctx, { parent, signal, label, prompt, schema, cwd, timeoutMs, asJudge }) {
+/**
+ * Cheap directory snapshot: path → size+mtime. A timeout can then tell "did
+ * nothing" apart from "finished the work but never reported it".
+ */
+async function snapshotDir(dir) {
+  const seen = new Map()
+  const walk = async (current) => {
+    let entries
+    try {
+      entries = await readdir(current, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const entry of entries) {
+      const full = join(current, entry.name)
+      if (entry.isDirectory()) {
+        if (entry.name === '.git' || entry.name === 'node_modules' || entry.name === '__pycache__') continue
+        await walk(full)
+        continue
+      }
+      try {
+        const info = await stat(full)
+        seen.set(full, `${info.size}:${info.mtimeMs}`)
+      } catch {
+        // A file that vanished mid-scan is simply absent from the snapshot.
+      }
+    }
+  }
+  await walk(dir)
+  return seen
+}
+
+/** Files that appeared or changed between two snapshots. */
+function diffDir(before, after) {
+  if (!before || !after) return []
+  const changed = []
+  for (const [file, stamp] of after) {
+    if (before.get(file) !== stamp) changed.push(file)
+  }
+  return changed
+}
+
+async function runAgent(ctx, { parent, signal, label, prompt, schema, cwd, timeoutMs, asJudge, watchDir }) {
   const controller = new AbortController()
   const forwardAbort = () => controller.abort(signal.reason)
   signal.addEventListener('abort', forwardAbort, { once: true })
   const limit = timeoutMs ?? AGENT_TIMEOUT_MS
   let timedOut = false
+  // Snapshot before the call so a timeout can tell "did nothing" from
+  // "finished the work but never reported".
+  const before = watchDir ? await snapshotDir(watchDir) : null
 
   let activation
   let timer
@@ -601,13 +777,37 @@ async function runAgent(ctx, { parent, signal, label, prompt, schema, cwd, timeo
     settled.catch(() => {})
     const result = await Promise.race([settled, deadline])
     if (!result || result.stopReason !== 'completed') {
-      return { value: null, text: '', error: (result && (result.diagnostic || result.stopReason)) || 'no result' }
+      // Preserve everything we can about the failure. A bare "error" three
+      // letters long made judge failures undiagnosable: the diagnostic and the
+      // child's partial output were dropped, so the run log could not say why.
+      const diagnostic = result && result.diagnostic
+      const partial = textOf(result && result.output).trim()
+      return {
+        value: null,
+        text: partial,
+        error: [diagnostic, partial.slice(0, 300)].filter(Boolean).join(' :: ') || (result && result.stopReason) || 'no result',
+      }
     }
     const text = textOf(result.output)
     const value = result.structured != null ? result.structured : parseJson(text)
     return { value, text, error: value == null ? 'structured output missing' : null }
   } catch (error) {
-    if (timedOut) return { value: null, text: '', error: 'agent timed out and was stopped' }
+    if (timedOut) {
+      // A timeout is not proof of failure: the child may have written its
+      // deliverable and simply not returned in time. Report that honestly
+      // instead of pretending nothing happened.
+      const after = watchDir ? await snapshotDir(watchDir) : null
+      const produced = diffDir(before, after)
+      return {
+        value: null,
+        text: '',
+        error: produced.length
+          ? `agent timed out after writing ${produced.length} file(s): ${produced.slice(0, 3).join(', ')}`
+          : 'agent timed out and was stopped',
+        timedOut: true,
+        produced,
+      }
+    }
     return { value: null, text: '', error: error instanceof Error ? error.message : String(error) }
   } finally {
     clearTimeout(timer)
@@ -696,11 +896,16 @@ function formatResult(value) {
   if (value.reason) lines.push(`reason: ${value.reason}`)
   if (value.runDir) lines.push(`runDir: ${value.runDir}`)
   if (value.reviewMode) {
-    lines.push(
-      `评审方式: ${value.reviewMode.serial ? '串行' : '并行'}${
-        value.reviewMode.screenControl ? `（检测到屏幕控制工具：${(value.reviewMode.screenTools || []).join('、')}）` : ''
-      }`,
-    )
+    const mode = value.reviewMode
+    const why = mode.pointerControl
+      ? '（检测到指针控制工具，为免抢鼠标而串行）'
+      : mode.readOnlyScreen
+        ? '（只能截屏，互不干扰，保持并行）'
+        : ''
+    lines.push(`评审方式: ${mode.serial ? '串行' : '并行'}${why}${mode.effort ? `｜力度：${mode.effort}` : ''}`)
+    if (mode.screenTools && mode.screenTools.length) {
+      lines.push(`屏幕工具: ${mode.screenTools.join('、')}`)
+    }
   }
 
   const questions = Array.isArray(value.questions) ? value.questions : []
@@ -776,6 +981,19 @@ async function supervise(ctx, args, exec) {
   const progressEvery = clamp(Number(args.progressEvery) || 10, 3, 50)
   /** Reviewer questions the loop must see answered before it may approve. */
   const questions = normaliseQuestions(args.questions)
+  /**
+   * How hard reviewers dig. `fast` and `standard` both discourage self-built
+   * measurement rigs, which dominated long runs: a reviewer writing its own
+   * pixel-scanning script and re-running it four times is thorough but slow.
+   */
+  const reviewEffort = ['fast', 'standard', 'deep'].includes(args.reviewEffort)
+    ? args.reviewEffort
+    : 'standard'
+  /**
+   * What the reviewers must evaluate. Without it they tend to review the
+   * worker's own report instead of the product it describes.
+   */
+  const subject = String(args.subject || '').trim()
   const signal = exec.signal
   const parent = exec.agent
   if (!parent) throw new Error('supervise_loop must run inside an agent step')
@@ -798,13 +1016,15 @@ async function supervise(ctx, args, exec) {
   /** Absolute deadline for the whole run, honoured inside a round too. */
   const runDeadline = startedAt + TOTAL_BUDGET_MS
 
-  // Screen-control detection has to happen before the first judge runs, and it is
-  // decided once per run: installing or removing a CUA provider mid-run is not a
-  // case worth chasing.
+  // Screen detection has to happen before the first judge runs, and it is decided
+  // once per run: installing or removing a CUA provider mid-run is not a case
+  // worth chasing.
   const screen = detectScreenControl(ctx, parent)
-  const serialMode = args.serializeJudges === true
-  const autoSerial = args.serializeJudges !== false && screen.screenControl
-  const judgesInSerial = serialMode || autoSerial
+  // Only pointer control forces serial execution. A reviewer that can merely
+  // screenshot does not contend for anything, so parallel stays the default and
+  // the wall clock does not triple for nothing.
+  const autoSerial = args.serializeJudges !== false && screen.pointer
+  const judgesInSerial = args.serializeJudges === true || autoSerial
 
   let lastSuggestions = ''
   let bestSuggestions = []
@@ -837,7 +1057,9 @@ async function supervise(ctx, args, exec) {
       cwd,
       schema: WORKER_SCHEMA,
       timeoutMs: Math.min(AGENT_TIMEOUT_MS, remaining),
-      prompt: workerPrompt({ goal, round, maxRounds, memory, lastSuggestions, progressPath, progressEvery }),
+      // Watch the workspace so a timeout can still tell whether work landed.
+      watchDir: cwd,
+      prompt: workerPrompt({ goal, round, maxRounds, memory, lastSuggestions, progressPath, progressEvery, questions }),
     })
 
     // A worker FAILURE is not a blocking finding: the model returned nothing, so
@@ -845,25 +1067,43 @@ async function supervise(ctx, args, exec) {
     // makes the guard treat a transient error as a stalled project.
     if (!work.value) {
       const why = work.error || 'no result'
-      workerFailStreak += 1
-      history.push({ round, blocking: true, note: `worker 失败：${why}` })
-      await appendFile(runDir + '/STATE.md', `| ${round} | worker失败 | ${noNewline(why)} |\n`, 'utf8')
-      memory.push(`Round ${round}: worker 没有返回结果（${why}）`)
-      while (memory.length > 6) memory.shift()
-      // A timeout means the task outgrew the budget: another identical round would
-      // only burn the same time again, so stop and review whatever is on disk.
-      if (work.error === 'agent timed out and was stopped') {
-        earlyStop = {
-          reason: `worker 在 ${Math.round(Math.min(AGENT_TIMEOUT_MS, remaining) / 60000)} 分钟时被超时终止；它的改动通常已经写在磁盘上，下面是收尾复查`,
+      const produced = Array.isArray(work.produced) ? work.produced : []
+      // A timeout that still wrote files is not a dead round: the deliverable
+      // exists, the run just never heard about it. Reviewing what landed is far
+      // more useful than reporting a failure.
+      if (work.timedOut && produced.length > 0) {
+        lastSummary = `worker 超时未返回，但已写出 ${produced.length} 个文件（${produced.slice(0, 3).map((f) => f.split(/[\\/]/).pop()).join('、')}）`
+        history.push({ round, blocking: false, note: `worker 超时但产物已落盘：${produced.length} 个文件` })
+        await appendFile(runDir + '/STATE.md', `| ${round} | 超时有产物 | 已写出 ${produced.length} 个文件 |\n`, 'utf8')
+        memory.push(`Round ${round}: worker 超时，但已经把产物写到磁盘，按已完成处理`)
+        while (memory.length > 6) memory.shift()
+        work.value = {
+          summary: lastSummary,
+          changed: produced.map((path) => ({ path })),
+          howToUse: '（worker 超时未返回使用说明；请直接看产物文件）',
+          unpassable: [],
         }
-        break
+      } else {
+        workerFailStreak += 1
+        history.push({ round, blocking: true, note: `worker 失败：${why}` })
+        await appendFile(runDir + '/STATE.md', `| ${round} | worker失败 | ${noNewline(why)} |\n`, 'utf8')
+        memory.push(`Round ${round}: worker 没有返回结果（${why}）`)
+        while (memory.length > 6) memory.shift()
+        // A timeout means the task outgrew the budget: another identical round would
+        // only burn the same time again, so stop and review whatever is on disk.
+        if (work.timedOut) {
+          earlyStop = {
+            reason: `worker 在 ${Math.round(Math.min(AGENT_TIMEOUT_MS, remaining) / 60000)} 分钟时被超时终止，且没有在磁盘上留下新产物`,
+          }
+          break
+        }
+        if (workerFailStreak >= 2) {
+          earlyStop = { reason: `worker 连续 ${workerFailStreak} 轮没有返回结果，已停止循环` }
+          break
+        }
+        if (round === maxRounds) break
+        continue
       }
-      if (workerFailStreak >= 2) {
-        earlyStop = { reason: `worker 连续 ${workerFailStreak} 轮没有返回结果，已停止循环` }
-        break
-      }
-      if (round === maxRounds) break
-      continue
     }
     workerFailStreak = 0
 
@@ -908,9 +1148,12 @@ async function supervise(ctx, args, exec) {
         cwd,
         questions,
         // A judge that can move the real pointer must be told it owns the screen
-        // alone, and that another judge shares none of its state.
-        screenControl: screen.screenControl,
+        // alone; a judge that can only look needs the opposite advice.
+        screenControl: screen.evidence.length > 0,
+        pointer: screen.pointer,
         serial: judgesInSerial,
+        effort: reviewEffort,
+        subject,
       }),
     })
 
@@ -957,12 +1200,25 @@ async function supervise(ctx, args, exec) {
 
     const review = { value: aggregate.value ? { ...aggregate.value, personas: judgeRows } : mergeJudges(usableJudges, judgeRows) }
 
+    // The aggregation step may drop the structured answers even when the judges
+    // supplied them. Carry them over so the completeness check and the written
+    // report read the same data — otherwise a report can print "unanswered"
+    // for questions the check already accepted.
+    const judgeAnswers = usableJudges.flatMap((judge) => (Array.isArray(judge.answers) ? judge.answers : []))
+    if (!Array.isArray(review.value.answers) || review.value.answers.length === 0) {
+      if (judgeAnswers.length > 0) review.value = { ...review.value, answers: judgeAnswers }
+    } else if (judgeAnswers.length > 0) {
+      const seen = new Set(review.value.answers.map((a) => a && String(a.id).trim()))
+      const extra = judgeAnswers.filter((a) => a && !seen.has(String(a.id).trim()))
+      if (extra.length) review.value = { ...review.value, answers: [...review.value.answers, ...extra] }
+    }
+
     // Required questions must actually be answered. A report that ignores them is
     // incomplete no matter how good its own structure is, so this is checked in
     // code rather than trusted to the reviewer.
     const missing = missingQuestions(
       questions,
-      aggregate.value && aggregate.value.answers,
+      review.value.answers,
       ...usableJudges.map((judge) => judge.answers),
     )
     if (missing.length > 0) {
@@ -1036,7 +1292,7 @@ async function supervise(ctx, args, exec) {
         improvements,
         workerSummary: work.value.summary || '',
         howToUse: work.value.howToUse || '',
-        reviewMode: { serial: judgesInSerial, screenControl: screen.screenControl, screenTools: screen.evidence },
+        reviewMode: { serial: judgesInSerial, pointerControl: screen.pointer, readOnlyScreen: screen.readOnly, screenTools: screen.evidence, effort: reviewEffort },
         progress: await readProgress(runDir),
       }
       await writeReport(runDir, value)
@@ -1096,12 +1352,16 @@ async function supervise(ctx, args, exec) {
         work: '(worker 没有返回结果；它的改动可能已经落在磁盘上，请直接检查现有产物)',
         cwd,
         final: true,
+        questions,
       }),
     })
     if (final.value) {
       bestSuggestions = Array.isArray(final.value.suggestions) ? final.value.suggestions : []
       bestImprovements = Array.isArray(final.value.improvements) ? final.value.improvements : []
       bestPersonas = Array.isArray(final.value.personas) ? final.value.personas : []
+      // The final review may be the only pass that answered the required
+      // questions; carry its answers so the report is not empty.
+      if (Array.isArray(final.value.answers)) bestAnswers = final.value.answers
       history.push({
         round: history.length + 1,
         blocking: final.value.blocking === true,
@@ -1131,7 +1391,7 @@ async function supervise(ctx, args, exec) {
     suggestions: bestSuggestions,
     improvements: bestImprovements,
     workerSummary: lastSummary,
-    reviewMode: { serial: judgesInSerial, screenControl: screen.screenControl, screenTools: screen.evidence },
+    reviewMode: { serial: judgesInSerial, pointerControl: screen.pointer, readOnlyScreen: screen.readOnly, screenTools: screen.evidence, effort: reviewEffort },
     progress: await readProgress(runDir),
   }
   await writeReport(runDir, value)
@@ -1166,10 +1426,12 @@ async function writeReport(runDir, value) {
     value.reason ? `- 说明：${value.reason}` : '',
     value.reviewMode
       ? `- 评审方式：${value.reviewMode.serial ? '串行（一次一个）' : '并行'}${
-          value.reviewMode.screenControl
-            ? `｜检测到屏幕控制工具：${(value.reviewMode.screenTools || []).join('、') || '有'}`
-            : ''
-        }`
+          value.reviewMode.pointerControl
+            ? '｜检测到指针控制工具，为避免抢鼠标而串行'
+            : value.reviewMode.readOnlyScreen
+              ? '｜只能截屏，互不干扰，保持并行'
+              : ''
+        }${value.reviewMode.effort ? `｜力度：${value.reviewMode.effort}` : ''}`
       : '',
     value.workerSummary ? `- worker 自述：${value.workerSummary}` : '',
     '',
@@ -1257,7 +1519,18 @@ function defineTool(ctx) {
         serializeJudges: {
           type: 'boolean',
           description:
-            'Run reviewers one after another instead of in parallel. Defaults to automatic: when the reviewing agent holds screen-control tools (screenshot, click, keyboard), parallel reviewers would fight over one pointer and one foreground window, so they are serialized. Pass true to force serial execution, false to force parallel.',
+            'Run reviewers one after another instead of in parallel. Defaults to automatic: reviewers are serialized only when the reviewing agent holds POINTER-control tools (click, type, drag), because those fight over one pointer. Screenshot-only reviewers stay parallel.',
+        },
+        reviewEffort: {
+          type: 'string',
+          enum: ['fast', 'standard', 'deep'],
+          description:
+            'How hard reviewers dig. "standard" (default) prefers direct observation and only measures what would change the verdict — quality first, but no repeated verification. "fast" stops at the shortest path and skips measurement. "deep" allows scripts and pixel measurement, useful when two reviewers disagree on a fact.',
+        },
+        subject: {
+          type: 'string',
+          description:
+            'What the reviewers must evaluate, e.g. "index.html rendered as screenshot.png — the page itself". Strongly recommended whenever the worker also writes a report: without it, reviewers often review the report instead of the product.',
         },
       },
       required: ['goal'],

@@ -15,11 +15,29 @@ A DeepSeek Harness bundle for supervised building: **one agent writes, a differe
 | `maxRounds` | Build→review rounds, 1–6 (default 3) |
 | `progressEvery` | The worker appends a progress note about every N tool steps (default 10) |
 | `questions` | **Questions the reviewers must answer one by one.** Each becomes its own item (`Q1`, `Q2`, …). The loop checks in code that every one carries an answer and blocks otherwise, so a reviewer cannot substitute its own report structure |
-| `serializeJudges` | Run reviewers one after another. Defaults to automatic when screen-control tools are present |
+| `subject` | **What the reviewers must evaluate**, e.g. "index.html rendered as screenshot.png — the page itself". Recommended whenever the worker also writes a report: without it, reviewers often review the report instead of the product |
+| `reviewEffort` | How hard reviewers dig: `fast` (shortest path, no measurement), `standard` (default — measure only what changes the verdict), `deep` (scripts, pixel measurement). Quality first; see "Reviewer effort" |
+| `serializeJudges` | Run reviewers one after another. Defaults to automatic when **pointer-control** tools (click, type, drag) are present — screenshot-only reviewers stay parallel |
 
 ### Why `questions` exists
 
 Asked for "six specific answers", a reviewer will happily hand back its own eight-dimension scorecard instead. The tool does not trust the prompt to prevent that: `questions` are numbered, passed to every judge and to the merge step, and the run is judged **blocking** while any answer is missing. A run whose reviewers ignored the list cannot end in `APPROVED`.
+
+### Why `subject` exists
+
+The failure that motivated it: the worker wrote `review.md`, then the reviewers reviewed *that report* instead of the page it described, leaving every required question unanswered. `subject` names the product so the reviewers evaluate the right thing. Without it, the tool still warns every judge that `review.md`/`REPORT.md` files are documentation, not deliverables.
+
+## Reviewer effort
+
+`reviewEffort` sets how hard the reviewers dig, with `standard` as the default:
+
+| Effort | Behaviour |
+|---|---|
+| `fast` | Direct observation, shortest path, no self-written scripts, no re-verification |
+| `standard` | Observe directly; measure only what would change the blocking verdict; no repeated verification |
+| `deep` | Scripts, pixel measurement, multi-run comparisons — for when two reviewers disagree on a fact |
+
+Every effort level also enforces **evidence provenance**, which costs nothing and fixes a real defect: a number derived from CSS values was once written as if it had been measured, and source-code findings were mixed into "what I saw on screen". Reviewers must label every number's source (seen / measured / derived from code), write derived values as "约/估算" rather than "实测", and mark code-derived conclusions with "查源码可知". The merge step re-checks this.
 
 ## Screen control and reviewer safety
 
@@ -28,7 +46,7 @@ A reviewer that can drive the real screen is far more useful — it can hover, t
 | Concern | Enforced how |
 |---|---|
 | Reviewers must not edit the deliverable | A `tools.guard()` denies `write`, `edit`, `apply_patch` and similar for the reviewer's own agent id. The prompt says it; the guard is what makes it true |
-| Parallel reviewers would fight over one pointer | Screen-control tools are detected from the calling agent's tool set (**screenshot**, **click**, **keyboard**, `computer_use`, …) and reviewers are serialized automatically. Override with `serializeJudges` |
+| Parallel reviewers would fight over one pointer | **Pointer-control** tools (click, type, drag, keypress) are detected and reviewers are serialized. Screenshot/snapshot-only reviewers are **not** serialized — they contend for nothing, so parallel stays the default. Override with `serializeJudges` |
 | A reviewer could delete or send something real | `launch_app`, `uninstall`, `shutdown`, `delete`, `send_mail`, `purchase` and similar are denied by the same guard, and the prompt asks for the background desktop, the working directory only, and no irreversibility |
 
 Detected tools are listed in the report header, so you can see which mode the run used.
@@ -103,9 +121,9 @@ The run always ends, on the first of:
 | Same blocking findings twice in a row | `STUCK` — the worker is not moving, so looping again would just repeat |
 | The blocking count does not shrink between two rounds (wording-independent) | `STUCK` — catches a supervisor that rephrases the same issue |
 | Worker changed no file for two rounds | `STUCK` |
-| One subagent exceeds 20 minutes | That call is aborted; the run stops and reviews whatever is on disk |
+| One subagent exceeds 20 minutes | That call is aborted. For the **worker**, a directory snapshot tells "wrote nothing" from "finished but never reported": if files landed, the run continues to review them instead of failing |
 | 40 minutes of total run time | No new round starts |
-| No supervisor pass ever completed | A final review pass runs against the current files, so the report is never empty |
+| No supervisor pass ever completed | A final review pass runs against the current files, so the report is never empty — and it answers the required questions, so a timeout does not leave the report blank |
 
 The result text also tells the calling agent not to invoke the tool a second time, so a "still blocking" report is handed to you instead of being re-run.
 
@@ -117,7 +135,8 @@ The result text also tells the calling agent not to invoke the tool a second tim
 - **Subjective goals need concrete criteria.** "Make it minimal" yields an opinion; "how many distinct elements are on screen?" yields a number. Put the criteria in `questions`.
 - A reviewer that fails silently loses its vote: the round continues with the survivors, and the report shows only the personas that returned.
 - Screen-control reviews cost far more than file reviews — every action is a screenshot, and a screenshot is thousands of tokens.
-- Reviewer file guards cover the tools this bundle knows by name. A canvas-only backend that exposes no tool names cannot be detected, and falls back to parallel mode.
+- Reviewer file guards cover the tools this bundle knows by name; a reviewer can still write a temp file via a generic shell tool (e.g. cropping a screenshot to zoom in). This is usually benign test scaffolding, not product tampering, but it means "read-only" is enforced for the named write tools, not for arbitrary shell commands.
+- **Image review needs an image-capable model.** If the model cannot read images, `read_image` fails and reviewers fall back to source code plus live browser rendering — which still verifies structure and interaction, but loses the visual layer (spacing, colour feel, hierarchy).
 
 ## Development
 

@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "监督循环",
+    "description": "把一个目标交给自主的监工、工人、检查与评委循环，反复迭代直到验收单全部通过。",
+    "detail": "docs/DETAIL.md"
+  }
+}

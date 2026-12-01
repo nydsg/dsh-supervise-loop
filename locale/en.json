@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Supervise loop",
+    "description": "Delegate one goal to an autonomous supervisor, worker, checker, and critic loop that repeats until the acceptance rubric passes.",
+    "detail": "docs/DETAIL.md"
+  }
+}

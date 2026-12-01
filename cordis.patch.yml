@@ -1,0 +1,3 @@
+- insert:
+    - id: supervise-loop
+      name: '@local/dsh-supervise-loop'
